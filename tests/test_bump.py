@@ -130,7 +130,7 @@ def test_go(tmp_path):
 
 
 @needs("cargo")
-@pytest.mark.parametrize("spec", ['"0.7.0"', '{ version = "0.7.0", default-features = false }'])
+@pytest.mark.parametrize("spec", ['"=1.6.0"', '{ version = "=1.6.0", default-features = false }'])
 def test_cargo(tmp_path, spec):
     (tmp_path / "src").mkdir()
     (tmp_path / "src/lib.rs").write_text("")

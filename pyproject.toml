@@ -38,9 +38,11 @@ path = "patchbot/__init__.py"
 
 [tool.hatch.build.targets.sdist]
 include = ["patchbot", "tests", "CHANGELOG.md"]
+core-metadata-version = "2.4"  # upload tools reject newer ones
 
 [tool.hatch.build.targets.wheel]
 packages = ["patchbot"]
+core-metadata-version = "2.4"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
