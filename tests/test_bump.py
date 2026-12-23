@@ -129,16 +129,35 @@ def test_go(tmp_path):
     assert _versions(tmp_path, "golang.org/x/text") == ["0.3.8"]
 
 
-@needs("cargo")
-@pytest.mark.parametrize("spec", ['"=1.6.0"', '{ version = "=1.6.0", default-features = false }'])
-def test_cargo(tmp_path, spec):
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src/lib.rs").write_text("")
-    (tmp_path / "Cargo.toml").write_text(
+def _cargo_toml(path, spec):
+    (path / "src").mkdir(exist_ok=True)
+    (path / "src/lib.rs").write_text("")
+    (path / "Cargo.toml").write_text(
         f'[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nsmallvec = {spec}\n')
+
+
+@needs("cargo")
+@pytest.mark.parametrize("spec,expected", [
+    ('"=1.6.0"', '"=1.6.1"'),                                      # exact pin: moved, and stays exact
+    ('{ version = "=1.6.0", default-features = false }', '{ version = "=1.6.1", default-features = false }'),
+    ('"1.6.0"', '"1.6.0"'),                                        # range allows it: lockfile only
+])
+def test_cargo(tmp_path, spec, expected):
+    _cargo_toml(tmp_path, '"=1.6.0"')
     assert bump._run(tmp_path, "cargo", "generate-lockfile") == (True, "")
+    _cargo_toml(tmp_path, spec)
     assert bump.try_bump(str(tmp_path), "cargo", "smallvec", "1.6.1") == (True, "")
     assert _versions(tmp_path, "smallvec") == ["1.6.1"]
+    assert f"smallvec = {expected}\n" in (tmp_path / "Cargo.toml").read_text()
+
+
+@pytest.mark.parametrize("spec,expected", [
+    ('"1.6.0"', '"1.6.1"'), ('{ version = "=1.6.0", features = ["x"] }', '{ version = "=1.6.1", features = ["x"] }')])
+def test_cargo_without_a_lockfile(tmp_path, spec, expected):
+    _cargo_toml(tmp_path, spec)
+    assert bump.try_bump(str(tmp_path), "cargo", "smallvec", "1.6.1") == (True, "")
+    assert f"smallvec = {expected}\n" in (tmp_path / "Cargo.toml").read_text()
+    assert bump.try_bump(str(tmp_path), "cargo", "other", "1.0.0")[0] is False
 
 
 def test_unsupported_ecosystem_says_so(tmp_path):

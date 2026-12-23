@@ -119,15 +119,24 @@ def _bump_go(cwd: Path, name: str, version: str) -> Result:
 
 
 def _bump_cargo(cwd: Path, name: str, version: str) -> Result:
+    locked = (cwd / "Cargo.lock").exists()
+    update = ("cargo", "update", "-p", name, "--precise", version)
+    if locked:
+        # Enough whenever the manifest's range already allows the fixed version.
+        ok, detail = _run(cwd, *update)
+        if ok:
+            return ok, detail
     manifest = cwd / "Cargo.toml"
     text = manifest.read_text(encoding="utf-8") if manifest.exists() else ""
     new_text, count = re.subn(
-        rf'(?m)^(\s*{re.escape(name)}\s*=\s*(?:\{{[^}}\n]*?\bversion\s*=\s*)?)"[^"]*"', rf'\g<1>"{version}"', text)
+        rf'(?m)^(\s*{re.escape(name)}\s*=\s*(?:\{{[^}}\n]*?\bversion\s*=\s*)?"=?)[^"]*"', rf'\g<1>{version}"', text)
     if count:
         manifest.write_text(new_text, encoding="utf-8")
-    if (cwd / "Cargo.lock").exists():
-        return _run(cwd, "cargo", "update", "-p", name, "--precise", version)
-    return bool(count), "" if count else f"{name} is not a direct dependency in Cargo.toml"
+    elif locked:
+        return False, detail
+    else:
+        return False, f"{name} is not a direct dependency in Cargo.toml"
+    return _run(cwd, *update) if locked else (True, "")
 
 
 _BUMPERS = {
