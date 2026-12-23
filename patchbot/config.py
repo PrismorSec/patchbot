@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
+FAIL_ON = ("critical", "high", "medium", "low", "none")
+
 
 @dataclass
 class Config:
@@ -26,19 +28,26 @@ class Config:
         cfg = cls()
         toml_path = Path(path) if path else Path("patchbot.toml")
         if not toml_path.exists():
+            if path:
+                raise RuntimeError(f"config file not found: {path}")
             return cfg
-        data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        try:
+            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            raise RuntimeError(f"{toml_path} is not valid TOML: {exc}") from exc
         inventory = data.get("inventory", {})
         if "paths" in inventory:
             cfg.paths = inventory["paths"]
         if "sbom" in inventory:
             cfg.sbom = inventory["sbom"]
         if "feeds" in data:
-            cfg.feeds = data["feeds"]
+            cfg.feeds |= data["feeds"]  # OSV.dev stays on unless disabled
         if "scanners" in data:
             cfg.scanners = data["scanners"]
         report = data.get("report", {})
         cfg.fail_on = report.get("fail_on", cfg.fail_on)
+        if cfg.fail_on not in FAIL_ON:
+            raise RuntimeError(f"{toml_path}: fail_on must be one of {', '.join(FAIL_ON)}, not {cfg.fail_on!r}")
         cfg.ignore = report.get("ignore", cfg.ignore)
         fix = data.get("fix", {})
         cfg.agent = fix.get("agent", cfg.agent)

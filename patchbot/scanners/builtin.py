@@ -15,34 +15,31 @@ from patchbot.models import Finding
 from patchbot.scanners import formats
 
 
-def _run(cmd: List[str]) -> str:
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+def _run(cmd, **kwargs) -> str:
+    """Stdout of a scanner. Most exit non-zero when they find something, so
+    only a failure that also printed nothing is an error."""
+    if isinstance(cmd, list) and shutil.which(cmd[0]) is None:
+        raise RuntimeError(f"scanner {cmd[0]!r} is enabled in patchbot.toml but is not installed")
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600, **kwargs)
+    if result.returncode != 0 and not result.stdout.strip():
+        name = cmd[0] if isinstance(cmd, list) else cmd
+        raise RuntimeError(f"scanner {name!r} failed (exit {result.returncode}): {result.stderr.strip()[-2000:]}")
     return result.stdout
 
 
 def trivy(cwd: str, config: dict) -> List[Finding]:
-    if shutil.which("trivy") is None:
-        return []
     out = _run(["trivy", "fs", "--format", "json", "--scanners", "vuln", "--quiet", cwd])
     return formats.parse_trivy(out) if out.strip() else []
 
 
 def grype(cwd: str, config: dict) -> List[Finding]:
-    if shutil.which("grype") is None:
-        return []
-    out = _run(["grype", cwd, "-o", "json"])
+    out = _run(["grype", f"dir:{cwd}", "-o", "json"])
     return formats.parse_grype(out) if out.strip() else []
 
 
 def osv_scanner(cwd: str, config: dict) -> List[Finding]:
-    if shutil.which("osv-scanner") is None:
-        return []
-    result = subprocess.run(
-        ["osv-scanner", "--format", "json", "-r", cwd],
-        capture_output=True, text=True, timeout=300,
-    )
-    # osv-scanner exits non-zero when it finds vulns; stdout is still valid JSON.
-    return formats.parse_osv_scanner(result.stdout) if result.stdout.strip() else []
+    out = _run(["osv-scanner", "--format", "json", "-r", cwd])
+    return formats.parse_osv_scanner(out) if out.strip() else []
 
 
 def command(cwd: str, config: dict) -> List[Finding]:
@@ -52,6 +49,6 @@ def command(cwd: str, config: dict) -> List[Finding]:
         raise ValueError("scanner type 'command' requires a 'cmd'")
     parser = formats.PARSERS.get(fmt)
     if parser is None:
-        raise ValueError(f"unknown scanner output format: {fmt!r}")
-    result = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, timeout=600)
-    return parser(result.stdout) if result.stdout.strip() else []
+        raise ValueError(f"unknown scanner output format: {fmt!r} (use one of {sorted(formats.PARSERS)})")
+    out = _run(cmd, shell=True, cwd=cwd)
+    return parser(out) if out.strip() else []

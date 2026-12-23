@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+from dataclasses import replace
 from typing import List
 
 from patchbot.models import Finding, dedupe
@@ -14,6 +16,19 @@ BUILTIN = {
 }
 
 
+def _relocate(finding: Finding, cwd: str) -> Finding:
+    """Scanners report paths relative to the scanned directory (grype with a
+    leading slash). Make them match patchbot's own, so findings merge."""
+    path = finding.package.path
+    for candidate in (path, os.path.join(cwd, path.lstrip("/"))):
+        if path and os.path.isfile(candidate):
+            candidate = os.path.normpath(candidate)
+            if os.path.isabs(candidate) and not os.path.isabs(cwd):
+                candidate = os.path.relpath(candidate)
+            return replace(finding, package=replace(finding.package, path=candidate))
+    return finding
+
+
 def run_all(cwd: str, scanners_config: dict) -> List[Finding]:
     plugins = load_plugins("patchbot.scanners", BUILTIN)
     findings: List[Finding] = []
@@ -25,5 +40,5 @@ def run_all(cwd: str, scanners_config: dict) -> List[Finding]:
         fn = plugins.get(scanner_type)
         if fn is None:
             raise ValueError(f"unknown scanner type: {scanner_type!r} (scanner {name!r})")
-        findings.extend(fn(cwd, cfg))
+        findings.extend(_relocate(f, cwd) for f in fn(cwd, cfg))
     return dedupe(findings)

@@ -11,5 +11,5 @@ def run(prompt: str, cwd: str, model: Optional[str] = None, timeout: int = 600,
            "--permission-mode", "acceptEdits"]
     if model:
         cmd += ["--model", model]
-    result = subprocess.run(cmd, cwd=cwd, timeout=timeout)
+    result = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, timeout=timeout)
     return result.returncode

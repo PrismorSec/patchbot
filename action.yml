@@ -24,10 +24,13 @@ inputs:
     description: Open auto-fix PRs for found vulnerabilities
     default: "false"
   agent:
-    description: Coding agent to use for fixes (claude|codex|api|openai|managed)
+    description: Coding agent to use when a version bump is not enough (claude|codex|api|openai|managed|none)
     default: "claude"
   model:
     description: Model ID to pass to the agent (claude|codex|api|openai|managed)
+    required: false
+  test-cmd:
+    description: Command that must pass before a fix is committed, e.g. "npm ci && npm test"
     required: false
   max-prs:
     description: Max number of fix PRs to open per run
@@ -50,22 +53,27 @@ runs:
       with:
         python-version: "3.12"
 
+    # Inputs reach the scripts below as environment variables, never pasted
+    # into them, so a value can't run as shell code.
     - name: Install patchbot
       shell: bash
+      env:
+        AGENT: ${{ inputs.agent }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
-        if [ "${{ inputs.agent }}" = "api" ] || [ "${{ inputs.agent }}" = "managed" ]; then
-          pip install "${{ github.action_path }}[yaml,api]"
-        elif [ "${{ inputs.agent }}" = "openai" ]; then
-          pip install "${{ github.action_path }}[yaml,openai]"
-        else
-          pip install "${{ github.action_path }}[yaml]"
-        fi
+        case "$AGENT" in
+          api|managed) pip install "$ACTION_PATH[api]" ;;
+          openai)      pip install "$ACTION_PATH[openai]" ;;
+          *)           pip install "$ACTION_PATH" ;;
+        esac
 
     - name: Install agent CLI
       if: inputs.fix == 'true' && (inputs.agent == 'claude' || inputs.agent == 'codex')
       shell: bash
+      env:
+        AGENT: ${{ inputs.agent }}
       run: |
-        if [ "${{ inputs.agent }}" = "codex" ]; then
+        if [ "$AGENT" = "codex" ]; then
           npm install -g @openai/codex
         else
           npm install -g @anthropic-ai/claude-code
@@ -74,16 +82,21 @@ runs:
     - name: Scan
       id: scan
       shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+        CONFIG: ${{ inputs.config }}
+        SARIF: ${{ inputs.sarif-output }}
+        FAIL_ON: ${{ inputs.fail-on }}
       run: |
-        set +e
-        ARGS="${{ inputs.path }}"
-        [ -n "${{ inputs.config }}" ] && ARGS="$ARGS --config ${{ inputs.config }}"
-        patchbot scan $ARGS --format sarif -o "${{ inputs.sarif-output }}" --fail-on "${{ inputs.fail-on }}"
-        echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+        code=0
+        patchbot scan "$SCAN_PATH" ${CONFIG:+--config "$CONFIG"} --format sarif -o "$SARIF" --fail-on "$FAIL_ON" || code=$?
+        echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+        # 1 means findings, and is handled at the end. Anything else means the scan did not finish.
+        [ "$code" -le 1 ] || exit "$code"
 
     - name: Upload SARIF
       if: inputs.upload-sarif == 'true'
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: ${{ inputs.sarif-output }}
 
@@ -91,16 +104,29 @@ runs:
       if: inputs.fix == 'true'
       shell: bash
       env:
+        SCAN_PATH: ${{ inputs.path }}
+        CONFIG: ${{ inputs.config }}
+        SARIF: ${{ inputs.sarif-output }}
+        AGENT: ${{ inputs.agent }}
+        MODEL: ${{ inputs.model }}
+        MAX_PRS: ${{ inputs.max-prs }}
+        TEST_CMD: ${{ inputs.test-cmd }}
+        GH_TOKEN: ${{ env.GH_TOKEN || env.GITHUB_TOKEN || github.token }}
+        GITHUB_TOKEN: ${{ env.GITHUB_TOKEN || github.token }}
         PATCHBOT_MANAGED_AGENT_ID: ${{ inputs.managed-agent-id }}
         PATCHBOT_MANAGED_ENVIRONMENT_ID: ${{ inputs.managed-environment-id }}
         PATCHBOT_MANAGED_VAULT_ID: ${{ inputs.managed-vault-id }}
       run: |
-        ARGS="${{ inputs.path }}"
-        [ -n "${{ inputs.config }}" ] && ARGS="$ARGS --config ${{ inputs.config }}"
-        [ -n "${{ inputs.model }}" ] && ARGS="$ARGS --model ${{ inputs.model }}"
-        patchbot fix $ARGS --agent "${{ inputs.agent }}" --max "${{ inputs.max-prs }}" --pr
+        # The report from the scan step must not count as uncommitted work, or end up in a PR.
+        echo "$SARIF" >> "$(git rev-parse --git-dir)/info/exclude"
+        git config user.name > /dev/null || git config user.name "github-actions[bot]"
+        git config user.email > /dev/null || git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        patchbot fix "$SCAN_PATH" ${CONFIG:+--config "$CONFIG"} ${MODEL:+--model "$MODEL"} \
+          ${TEST_CMD:+--test-cmd "$TEST_CMD"} --agent "$AGENT" --max "$MAX_PRS" --pr
 
     - name: Fail on findings
       if: steps.scan.outputs.exit_code != '0'
       shell: bash
-      run: exit 1
+      run: |
+        echo "::error::patchbot found vulnerabilities at or above the fail-on level"
+        exit 1

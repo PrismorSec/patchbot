@@ -10,6 +10,7 @@ import json
 import re
 from pathlib import Path
 from typing import List
+from urllib.parse import unquote
 
 from patchbot.models import Package
 
@@ -36,8 +37,11 @@ def _from_purl(purl: str):
     rest = match.group("rest").split("?", 1)[0]
     if "@" not in rest:
         return None
-    name, version = rest.rsplit("@", 1)
-    name = name.split("/", 1)[-1] if match.group("type").lower() != "npm" else name
+    name, version = (unquote(part) for part in rest.split("#", 1)[0].rsplit("@", 1))
+    if eco == "maven":
+        name = name.replace("/", ":", 1)  # OSV names Maven packages group:artifact
+    elif eco == "go":
+        version = version.removeprefix("v")
     return eco, name, version
 
 

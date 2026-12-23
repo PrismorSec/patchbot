@@ -2,266 +2,360 @@
 
 # patchbot
 
-**Vulnerability scanning with your scanners, your threat feeds, and a coding agent that opens the fix PR.**
+**Finds vulnerable dependencies and opens the pull requests that fix them.**
 
 [![PyPI](https://img.shields.io/pypi/v/patchbot?color=blue)](https://pypi.org/project/patchbot/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://pypi.org/project/patchbot/)
 [![CI](https://github.com/PrismorSec/patchbot/actions/workflows/ci.yml/badge.svg)](https://github.com/PrismorSec/patchbot/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![GitHub Action](https://img.shields.io/badge/GitHub-Action-2088FF?logo=githubactions&logoColor=white)](#github-actions)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/PrismorSec/patchbot/blob/main/LICENSE)
 
-<img src="docs/img/patchbot-demo.gif" alt="patchbot finds 5 advisories, fixes them, and re-scans clean" width="800">
+<img src="https://raw.githubusercontent.com/PrismorSec/patchbot/main/docs/img/patchbot-demo.gif" alt="patchbot finds advisories, fixes them, and re-scans clean" width="800">
 
 </div>
 
----
+patchbot reads your lockfiles, checks every package against [OSV.dev](https://osv.dev), and fixes what it finds, one branch per package. It tries a plain version bump first. If the bump breaks your tests, it hands the failure to a coding agent (Claude Code, Codex, or your own) to fix the code. It re-scans before it commits anything.
 
-patchbot inventories the packages in your repository, matches them against any threat feed, accepts findings from any scanner, and fixes what it finds. When a version bump is enough, it bumps. When the bump breaks the build, it hands the failure to a coding agent. It re-scans before opening each pull request.
+- [Get started](#get-started)
+- [Everyday use](#everyday-use)
+- [What it reads and what it can fix](#what-it-reads-and-what-it-can-fix)
+- [Run it in GitHub Actions](#run-it-in-github-actions)
+- [Configuration](#configuration)
+- [Choose an agent](#choose-an-agent)
+- [Troubleshooting](#troubleshooting)
 
-Run it as a CLI, as a GitHub Action, or as a scheduled [Claude Managed Agents](https://platform.claude.com/docs/en/managed-agents/overview) deployment with no CI involved.
+## Get started
 
-## Why patchbot
+You need Python 3.11 or newer. Scanning needs no account or API key.
 
-| | Dependabot / Renovate | Trivy / Grype alone | **patchbot** |
-|---|---|---|---|
-| Bring your own threat feed (private advisories, OSV format) | no | no | yes |
-| Bring your own scanner (any tool that emits SARIF / Trivy / Grype JSON) | no | n/a | yes |
-| Version bump + lockfile regeneration with no model call | yes | no | yes |
-| Fixes that need **code changes** (breaking major bump, failing tests) | no | no | yes, agent tier |
-| Re-scan before every PR | no | no | yes |
-| Agent runs **off** the CI runner; secrets stay out of the sandbox | no | no | yes, Managed Agents |
-| Works without CI (scheduled, any git host) | no | no | yes |
-
-## Installation
+**1. Install**
 
 ```bash
-pip install patchbot            # scan + bump-only fixes
-pip install "patchbot[api]"     # + Anthropic-backed agent tiers (api, managed)
-pip install "patchbot[openai]"  # + OpenAI Agents API tier (openai)
+pip install patchbot
 ```
 
-Requires Python 3.11 or newer. No other runtime dependencies.
-
-## Quick start
+**2. Scan.** Run this in your project's directory. It changes nothing.
 
 ```bash
-patchbot scan                    # inventory -> OSV.dev -> table report
-patchbot fix --dry-run           # preview the fix plan, change nothing
-patchbot fix --pr                # bump or fix, verify, open one PR per package
+patchbot scan
 ```
 
-<img src="docs/img/fix-dry-run.png" alt="patchbot fix --dry-run" width="800">
-
-## How it works
-
-```mermaid
-flowchart LR
-    inv["Inventory<br/>lockfiles · CycloneDX SBOM"]
-    feeds["Feeds<br/>OSV.dev · your OSV file / URL"]
-    scanners["Scanners<br/>trivy · grype · osv-scanner · any cmd"]
-    findings["Findings<br/>(deduplicated)"]
-    report["Report<br/>table · json · SARIF"]
-    fix["Fix<br/>bump → verify → agent → verify → PR"]
-
-    inv --> feeds --> findings
-    inv --> scanners --> findings
-    findings --> report
-    findings --> fix
+```
+patchbot: checking 1 package(s) from 1 file(s)
+SEVERITY  PACKAGE     VERSION  ID                   FIXED IN  FILE               SOURCE
+HIGH      npm:lodash  4.17.20  GHSA-35jh-r3h4-6jhm  4.17.21   package-lock.json  osv
+HIGH      npm:lodash  4.17.20  GHSA-r5fr-rjxr-66jc  4.18.0    package-lock.json  osv
 ```
 
-**Inventory.** Parsers for npm, pnpm, and yarn lockfiles, `requirements*.txt`, `pyproject.toml`, `go.mod`, and `Cargo.toml`. For other ecosystems, point patchbot at a CycloneDX SBOM from `syft`, `cdxgen`, or your own tooling.
+Each row is one advisory for one installed version. `FIXED IN` is where the fix landed.
 
-**Feeds.** OSV.dev is on by default. To add a private feed, serve OSV-schema JSON from a file or URL. You keep one format.
+**3. Preview the fixes.** This changes nothing either.
 
-**Scanners.** Wrappers for `trivy`, `grype`, and `osv-scanner`. The `command` scanner runs any tool that writes SARIF, Trivy, Grype, or osv-scanner JSON to stdout.
+```bash
+patchbot fix --dry-run
+```
 
-**Fix.** One branch per vulnerable package, in four steps:
+```
+[dry-run] npm:lodash: 4.17.20 -> 4.18.0 in package-lock.json
+    clears GHSA-35jh-r3h4-6jhm, GHSA-r5fr-rjxr-66jc
+```
 
-1. **Bump.** patchbot rewrites the pin to the lowest version that clears every advisory and regenerates the lockfile with the ecosystem's own tool. No model call.
-2. **Verify.** patchbot re-scans, runs `test_cmd`, and rejects any diff that reaches outside the dependency surface (CI config, dotfiles).
-3. **Escalate.** If step 2 fails, patchbot briefs the agent with the failure itself: "bumped `lodash` to 4.18.0; tests fail with ...". The agent fixes the code.
-4. **Verify again.** Then commit, push, and open the PR with the advisory table in the body.
+**4. Fix, with version bumps only.** Commit or stash your own work first; patchbot refuses to run on a dirty tree. `--agent none` means no AI is involved.
 
-`--agent none` skips step 3 and gives you bump-only mode.
+```bash
+patchbot fix --agent none --test-cmd "npm ci && npm test"
+```
 
-## Commands
+```
+[committed] npm:lodash: patchbot-npm-lodash (bump)
+```
 
-| Command | What it does |
+You are still on your own branch. The fix is on `patchbot-npm-lodash`. Look at it with `git diff main patchbot-npm-lodash`, then merge or delete it.
+
+**5. Open pull requests.** This needs the [GitHub CLI](https://cli.github.com), logged in with `gh auth login`.
+
+```bash
+patchbot fix --test-cmd "npm ci && npm test" --pr
+```
+
+Without `--agent none`, a bump that fails your tests goes to Claude Code. See [Choose an agent](#choose-an-agent) for the others.
+
+> The bump updates your lockfile, not your installed packages. Start `--test-cmd` with an install (`npm ci`, `pip install -r requirements.txt`, `uv sync`), or your tests run against the old version. It runs in the directory you asked to fix, or in the current directory if you listed several.
+
+## Everyday use
+
+| I want to | Command |
 |---|---|
-| `patchbot scan [paths...]` | Run the pipeline and print a report. Exits 1 when any finding meets `--fail-on` (default `high`). |
-| `patchbot fix [paths...]` | Run the fix loop. `--dry-run` previews; `--pr` pushes and opens pull requests through `gh`. |
-| `patchbot plugins` | List each registered feed, scanner, and agent, built in and third party. |
-| `patchbot managed ...` | Set up (`init`) and schedule (`deploy`, `list`, `pause`, `unpause`) the Managed Agents backend. |
+| Scan another directory, or several | `patchbot scan services/api services/web` |
+| Fail a build only on critical findings | `patchbot scan --fail-on critical` |
+| Get machine-readable output | `patchbot scan --format json -o report.json` |
+| Get SARIF for a code scanning tool | `patchbot scan --format sarif -o report.sarif` |
+| Fix only the worst package | `patchbot fix --max 1` |
+| Fix with Codex | `patchbot fix --agent codex` |
+| Silence an advisory you have accepted | `ignore = ["GHSA-..."]` under `[report]` in `patchbot.toml` |
+| See every option | `patchbot scan --help`, `patchbot fix --help` |
 
-<details>
-<summary><code>patchbot scan</code></summary>
-<br>
-<img src="docs/img/scan.png" alt="patchbot scan" width="800">
-</details>
+**Exit codes**
 
-<details>
-<summary><code>patchbot scan --format json</code></summary>
-<br>
-<img src="docs/img/scan-json.png" alt="patchbot scan --format json" width="800">
-</details>
+| Code | `patchbot scan` | `patchbot fix` |
+|---|---|---|
+| 0 | Nothing at or above `--fail-on` (default `high`) | Every attempted fix worked, or there was nothing to fix |
+| 1 | Something at or above `--fail-on` | At least one fix or pull request failed |
+| 2 | The scan could not finish, so don't trust it as clean | The run could not start |
 
-<details>
-<summary><code>patchbot plugins</code></summary>
-<br>
-<img src="docs/img/plugins.png" alt="patchbot plugins" width="800">
-</details>
+**What each `fix` result means**
+
+| Result | Meaning |
+|---|---|
+| `committed` | The fix is on a local branch |
+| `pr-opened` | The fix is pushed and the pull request is open |
+| `pr-failed` | The fix is on a local branch, but pushing it or opening the pull request failed |
+| `failed` | Neither the bump nor the agent worked. The branch is deleted |
+| `skipped` | No fixed version exists, the branch already exists, or `--max` was reached |
+
+### How a fix is checked
+
+For each package, worst severity first, patchbot creates a branch from the one you are on, and then:
+
+1. **Bumps** the version to the lowest one that clears every advisory, and regenerates the lockfile with your package manager.
+2. **Checks** the result. The advisories must be gone from a fresh scan, `--test-cmd` must pass, and the diff must not touch CI config, dotfiles or `node_modules`.
+3. **Asks the agent** if a check failed, giving it the failure output, then runs the same checks again.
+4. **Commits**, and with `--pr` pushes the branch and opens a pull request that lists the advisories and the checks.
+
+If the checks still fail, the branch is deleted. Either way you end up back where you started.
+
+## What it reads and what it can fix
+
+| Ecosystem | Reads | Indirect dependencies | Automatic bump |
+|---|---|---|---|
+| npm | `package-lock.json`, `npm-shrinkwrap.json` | yes | yes |
+| pnpm | `pnpm-lock.yaml` | yes | yes |
+| Yarn 1 | `yarn.lock` | yes | direct dependencies |
+| Yarn 2+ | `yarn.lock` | yes | yes |
+| Python (uv) | `uv.lock` | yes | yes |
+| Python (Poetry) | `poetry.lock` | yes | no, goes to the agent |
+| Python (pip) | `requirements*.txt`, `pyproject.toml` | only if pinned there | `==` pins without hashes |
+| Go | `go.mod` | as listed in `go.mod` | yes |
+| Rust | `Cargo.lock`, or `Cargo.toml` without one | yes, with `Cargo.lock` | yes |
+
+A bump needs the matching tool (`npm`, `uv`, `go` and so on) on your `PATH`. An indirect dependency can only move as far as the packages that depend on it allow.
+
+Python requirements without an `==` pin are skipped, because the installed version is unknown. patchbot prints how many it skipped.
+
+For Ruby, Java, or anything else, generate a CycloneDX SBOM with a tool such as `syft` or `cdxgen` and set `[inventory] sbom`. This works for `scan` only.
+
+## Run it in GitHub Actions
+
+### Scan and report to the Security tab
+
+Save this as `.github/workflows/patchbot.yml`:
+
+```yaml
+name: patchbot
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PrismorSec/patchbot@v0
+        with:
+          fail-on: high
+```
+
+On a private repository without GitHub code scanning, add `upload-sarif: "false"`.
+
+<img src="https://raw.githubusercontent.com/PrismorSec/patchbot/main/docs/img/code-scanning.jpg" alt="Code scanning alerts detected by patchbot" width="800">
+
+### Open fix pull requests every week
+
+First, allow it: **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**.
+
+```yaml
+name: patchbot fix
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  security-events: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PrismorSec/patchbot@v0
+        with:
+          fix: "true"
+          agent: none                     # version bumps only
+          test-cmd: npm ci && npm test
+          fail-on: none                   # report through pull requests, not a red build
+```
+
+To let an agent handle the bumps that break your tests, change `agent` and add its key:
+
+```yaml
+        with:
+          fix: "true"
+          agent: api                      # or claude, codex, openai, managed
+          test-cmd: npm ci && npm test
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+```
+
+Run `fix` on `schedule`, `workflow_dispatch` or `push`. On `pull_request`, GitHub checks out a detached commit and `fix` will refuse to start.
+
+GitHub does not start other workflows for pull requests opened with the default token. If your required checks don't run on patchbot's pull requests, pass a personal access token or GitHub App token as `GH_TOKEN` in `env`, and as `token` to `actions/checkout`.
+
+<img src="https://raw.githubusercontent.com/PrismorSec/patchbot/main/docs/img/fix-pr.jpg" alt="A pull request opened by patchbot" width="800">
+
+Every input is described in [`action.yml`](https://github.com/PrismorSec/patchbot/blob/main/action.yml).
 
 ## Configuration
 
-Put `patchbot.toml` in the repository root. CLI flags override the file.
+patchbot needs no config file. To save your settings, put `patchbot.toml` in the directory you run it from, or pass `--config`. Command-line flags win over the file.
+
+A good starting point:
 
 ```toml
-[inventory]
-paths = ["."]
-# sbom = "sbom.cdx.json"
-
-[feeds.osv]
-enabled = true
-
-[feeds.internal]                # your own threat feed
-type = "url"                    # or "file" with path = "..."
-url  = "https://intel.example.com/advisories.json"
-
-[scanners.trivy]
-enabled = true
-
-[scanners.custom]               # your own scanner
-type   = "command"
-cmd    = "./scan.sh"
-format = "sarif"                # sarif | trivy | grype | osv-scanner
-
 [report]
 fail_on = "high"                # critical | high | medium | low | none
-ignore  = ["GHSA-xxxx-xxxx-xxxx"]
+ignore  = ["GHSA-xxxx-xxxx-xxxx"]   # GHSA, CVE and PYSEC ids all work
 
 [fix]
 agent    = "claude"             # claude | codex | api | openai | command | managed | none
-model    = "claude-opus-5"      # optional; forwarded to the agent
+test_cmd = "npm ci && npm test"
 max_prs  = 5
-test_cmd = "npm test"
-# cmd = "aider --yes --message {prompt}"     # agent = "command" only
+# model  = "claude-opus-5-6"    # default: whatever the agent uses
+```
 
-[fix.managed]                   # agent = "managed" only; printed by `patchbot managed init`
+Everything else:
+
+```toml
+[inventory]
+paths = ["services/api", "services/web"]   # default: ["."]
+sbom  = "sbom.cdx.json"                    # CycloneDX; scan only
+
+# Threat feeds. OSV.dev is on unless you turn it off.
+[feeds.osv]
+enabled = true
+
+[feeds.internal]                # your own advisories, as OSV-format JSON
+type = "url"                    # or "file" with path = "advisories.json"
+url  = "https://intel.example.com/advisories.json"
+
+# Extra scanners. Install them yourself; a missing one is an error.
+[scanners.trivy]                # also: grype, osv-scanner
+enabled = true
+
+[scanners.custom]               # any tool that prints one of these formats
+type   = "command"
+cmd    = "./scan.sh"
+format = "sarif"                # sarif | trivy | grype | osv-scanner
+```
+
+A private feed is a JSON list of [OSV records](https://ossf.github.io/osv-schema/), or `{"vulns": [...]}`:
+
+```json
+[{
+  "id": "INTERNAL-1",
+  "summary": "Do not use before 2.0",
+  "database_specific": {"severity": "HIGH"},
+  "affected": [{
+    "package": {"ecosystem": "npm", "name": "left-pad"},
+    "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "2.0.0"}]}]
+  }]
+}]
+```
+
+`cmd` and `test_cmd` run in your shell, so only use a `patchbot.toml` you trust. SARIF carries no package versions, so findings from a `sarif` scanner are reported but not fixed.
+
+## Choose an agent
+
+The agent only runs when a version bump is not enough.
+
+| `--agent` | Where it runs | What it needs |
+|---|---|---|
+| `none` | Nowhere: version bumps only | Nothing |
+| `claude` (default) | Your machine | [Claude Code](https://claude.com/claude-code), logged in |
+| `codex` | Your machine | The Codex CLI, logged in |
+| `api` | Your machine, no CLI needed | `pip install "patchbot[api]"` and `ANTHROPIC_API_KEY` |
+| `openai` | Your machine, no CLI needed | `pip install "patchbot[openai]"` and `OPENAI_API_KEY` |
+| `command` | Your machine | Any tool that takes a prompt and edits files |
+| `managed` | Anthropic's sandbox | One-time setup, below |
+
+For your own tool, `{prompt}` is replaced with the task, already quoted:
+
+```bash
+patchbot fix --agent command --cmd "aider --yes --message {prompt}"
+```
+
+**Security.** Every agent except `managed` has a shell where patchbot runs, and its prompt includes advisory text and test output. In CI that puts it next to your secrets, so give that job only the secrets it needs. patchbot rejects changes to CI config and dotfiles, but review the pull requests before you merge them.
+
+### Managed Agents
+
+`managed` runs the agent in a [Claude Managed Agents](https://platform.claude.com/docs/en/managed-agents/overview) sandbox, away from your CI runner and its secrets. patchbot pushes the branch, the agent works on a clone, and patchbot re-checks the result on your side.
+
+```bash
+pip install "patchbot[api]"
+export ANTHROPIC_API_KEY=...  GITHUB_TOKEN=...
+patchbot managed init --github-mcp-token "$GITHUB_MCP_TOKEN"   # prints three ids
+```
+
+Put the ids in `patchbot.toml`, or in the action's `managed-*` inputs:
+
+```toml
+[fix]
+agent = "managed"
+
+[fix.managed]
 agent_id       = "agent_..."
 environment_id = "env_..."
 vault_id       = "vlt_..."
 ```
 
-## Choosing an agent backend
-
-| Backend | Runs where | Needs | Use it for |
-|---|---|---|---|
-| `claude` / `codex` | Your machine or runner, through the CLI on `PATH` | The CLI, logged in | Local development |
-| `api` | Your runner, in process | `pip install patchbot[api]`, `ANTHROPIC_API_KEY` | CI without Node |
-| `openai` | Your runner, in process | `pip install patchbot[openai]`, `OPENAI_API_KEY` | CI without Node, on OpenAI models |
-| `command` | Wherever your tool runs | Any agent that accepts a prompt (`aider`, `opencode`, ...) | Non-Anthropic models |
-| `managed` | **Anthropic's sandbox**, off your runner | `patchbot managed init` once, three IDs as secrets | CI where the agent must not see repo secrets |
-
-### Managed Agents, the recommended CI backend
-
-An agent with a shell on your CI runner sits next to your repository secrets. The `managed` backend moves the agent into a [Claude Managed Agents](https://platform.claude.com/docs/en/managed-agents/overview) sandbox. Anthropic's git proxy authenticates `git push`; a vaulted GitHub MCP credential creates the pull request. Your GitHub token stays outside the sandbox. patchbot then re-scans the pushed branch on your side before it treats the fix as done.
-
-```bash
-pip install "patchbot[api]"
-patchbot managed init --github-mcp-token "$GITHUB_MCP_TOKEN"
-# prints agent_id, environment_id, vault_id; store them as repo secrets
-patchbot fix --agent managed --pr
-```
-
-## GitHub Actions
-
-**Scan and publish to the Security tab**
-
-```yaml
-permissions:
-  security-events: write
-steps:
-  - uses: actions/checkout@v4
-  - uses: PrismorSec/patchbot@v0
-    with:
-      fail-on: high
-```
-
-<img src="docs/img/code-scanning.jpg" alt="Code scanning alerts detected by patchbot" width="800">
-
-**Auto-fix with Managed Agents** (no Node, no agent on the runner)
-
-```yaml
-permissions:
-  contents: write
-  pull-requests: write
-steps:
-  - uses: actions/checkout@v4
-  - uses: PrismorSec/patchbot@v0
-    with:
-      fix: "true"
-      agent: managed
-      managed-agent-id: ${{ secrets.PATCHBOT_AGENT_ID }}
-      managed-environment-id: ${{ secrets.PATCHBOT_ENVIRONMENT_ID }}
-      managed-vault-id: ${{ secrets.PATCHBOT_VAULT_ID }}
-    env:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-```
-
-**Auto-fix with the in-runner `api` backend**
-
-```yaml
-permissions:
-  contents: write
-  pull-requests: write
-  security-events: write
-steps:
-  - uses: actions/checkout@v4
-  - uses: PrismorSec/patchbot@v0
-    with:
-      fix: "true"
-      agent: api
-    env:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-```
-
-**Weekly, against a private feed**
-
-```yaml
-on:
-  schedule:
-    - cron: "0 6 * * 1"
-steps:
-  - uses: actions/checkout@v4
-  - uses: PrismorSec/patchbot@v0
-    with:
-      config: patchbot.toml    # [feeds.internal] url = ...
-```
-
-[`action.yml`](./action.yml) documents each input. [`.github/workflows/patchbot-fix-example.yml`](.github/workflows/patchbot-fix-example.yml) is a complete workflow you can copy.
-
-A pull request opened by `patchbot fix --pr`:
-
-<img src="docs/img/fix-pr.jpg" alt="A pull request opened by patchbot" width="800">
-
-## Scheduled deployments (no CI)
-
-`patchbot managed deploy` creates a cron-scheduled Managed Agents session that clones your repositories, scans, fixes, and opens pull requests. Nothing in it depends on GitHub Actions, so it works with GitLab and Bitbucket too.
+[`patchbot-fix-example.yml`](https://github.com/PrismorSec/patchbot/blob/main/.github/workflows/patchbot-fix-example.yml) is a complete workflow. You can also skip CI and run on a schedule against GitHub repositories:
 
 ```bash
 patchbot managed deploy \
   --repos owner/api,owner/web \
   --cron "0 6 * * *" --tz UTC \
   --agent-id agent_... --environment-id env_... --vault-id vlt_... \
-  --run-now                       # fire one session now to test
+  --run-now                       # also run once now, to test it
 ```
 
-Manage it with `patchbot managed list | pause | unpause`. Anthropic jitters scheduled runs by up to nine minutes, and 1 to 3 AM local wall-clock times can skip or double-fire across DST changes. Schedule outside that window, or use UTC.
+Manage schedules with `patchbot managed list`, `pause` and `unpause`.
 
-## Extending patchbot
+## Troubleshooting
 
-Register a scanner, feed, or agent from your own package through entry points. No fork needed.
+**`you have uncommitted changes or untracked files`.** patchbot switches branches and resets files, so it only starts from a clean tree. Commit, `git stash -u`, or add the files to `.gitignore`.
+
+**`no supported lockfile or pinned manifest found`.** Nothing was checked. Generate a lockfile (`npm install --package-lock-only`, `uv lock`), or point patchbot at the right directory.
+
+**`branch patchbot-... already exists`.** An earlier fix is waiting. Merge it, or delete the branch to try again. With `--pr`, delete it on GitHub too.
+
+**`failed` with `still vulnerable after the change`.** Usually another package pins the old version. Update that package, or let an agent try.
+
+**`failed` with `test_cmd ... failed`.** The last 80 lines of its output are printed below the message. Check that the command passes on your branch without any fix.
+
+**`OSV.dev request failed`.** The scan stopped rather than report a false "clean". Try again, or set `[feeds.osv] enabled = false` if you work offline with your own feed.
+
+**`gh pr create` failed in Actions.** Allow Actions to create pull requests, as shown [above](#open-fix-pull-requests-every-week).
+
+## Extend it
+
+Register your own scanner, feed or agent from a Python package. `patchbot plugins` lists what is installed.
 
 ```toml
 # your_package/pyproject.toml
@@ -275,31 +369,15 @@ myfeed = "your_package.feed"             # match(packages, config) -> list[Findi
 myagent = "your_package.agent"           # run(prompt, cwd, model=None, timeout=600, config=None) -> int
 ```
 
-If you would rather not write Python, `[scanners.*] type = "command"` and `[feeds.*] type = "url" | "file"` cover most cases. `cmd` values run through your shell, so point them at tools you trust.
-
-## FAQ
-
-**Why did a fix report `failed`?** patchbot prints the reason: the advisory still reproduces after the bump or the agent run, `test_cmd` failed (with the log tail), or the change touched files outside the dependency surface. patchbot discards the branch and commits nothing.
-
-**What sets the exit code?** `scan` exits 1 when any finding meets `--fail-on` or worse; `none` exits 0. `fix` exits 1 if it could not fix any package.
-
-**How do I suppress one advisory?** `[report] ignore = ["GHSA-..."]`.
-
-**Do I need Node in CI?** Only for `--agent claude` or `codex`. The `api`, `openai` and `managed` backends need Python alone.
-
-**Which ecosystems include transitive dependencies?** npm, pnpm, and yarn, through their lockfiles. For Python, Go, and Rust, set `[inventory] sbom` to a CycloneDX file to scan the full resolved tree.
-
 ## Development
 
 ```bash
 git clone https://github.com/PrismorSec/patchbot && cd patchbot
-python -m venv .venv && .venv/bin/pip install -e ".[dev,yaml,api]"
-.venv/bin/pytest
+python -m venv .venv && .venv/bin/pip install -e ".[dev,api]"
+.venv/bin/pytest                 # bump tests use the package managers you have, and the network
 docs/screenshots.sh              # regenerate docs/img (needs charmbracelet/freeze)
 ```
 
-`examples/demo-npm` ships with a vulnerable `lodash` on purpose. The repository's own CI scans it, so the Security tab always shows live findings.
+`examples/demo-npm` has a vulnerable `lodash` on purpose. This repository's CI scans it.
 
-## License
-
-MIT
+[Changelog](https://github.com/PrismorSec/patchbot/blob/main/CHANGELOG.md) · MIT license

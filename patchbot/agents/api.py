@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
-DEFAULT_MODEL = "claude-opus-5"
+DEFAULT_MODEL = "claude-opus-5-6"
 MAX_TURNS = 30
 
 
@@ -56,7 +56,7 @@ def run(prompt: str, cwd: str, model: Optional[str] = None, timeout: int = 600,
     client = anthropic.Anthropic()
     runner = client.beta.messages.tool_runner(
         model=model or DEFAULT_MODEL,
-        max_tokens=8000,
+        max_tokens=16000,
         tools=[bash, write_file],
         messages=[{"role": "user", "content": prompt}],
     )

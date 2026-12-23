@@ -4,20 +4,29 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - run: pip install -e ".[dev,yaml,api]"
-      - run: pytest -q
+          python-version: ${{ matrix.python }}
+      # The bump tests drive the real package managers. npm, Yarn, Go and Cargo are on the image.
+      - run: npm install -g pnpm && pip install uv -e ".[dev,api]"
+      - run: pytest -q -rs
 
   self-scan:
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       security-events: write
     steps:
       - uses: actions/checkout@v4

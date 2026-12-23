@@ -1,17 +1,18 @@
-"""Manifest and lockfile parsers.
+"""Manifest and lockfile parsers: stdlib only, one Package per installed copy.
 
-Ported from prismor's prismor/runtime/deps.py: trimmed to pure functions
-that return Package objects instead of dicts, since patchbot has no
-policy-feed correlation step of its own.
+A file that exists but can't be read raises. Skipping it would report a
+clean scan for a project nobody looked at.
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import sys
+import tomllib
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Dict, Iterator, List
+from typing import Iterator, List, Tuple
 
 from patchbot.models import Package
 
@@ -24,210 +25,175 @@ _SKIP_DIR_NAMES = frozenset({
     ".claude", ".codex", ".cursor",
 })
 
+Pins = Iterator[Tuple[str, str]]
+
 
 def _iter_files(workspace: Path, *patterns: str) -> Iterator[Path]:
     for dirpath, dirnames, filenames in os.walk(workspace, followlinks=False):
-        here = Path(dirpath)
         dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIR_NAMES)
         for name in sorted(filenames):
             if any(fnmatch(name, pattern) for pattern in patterns):
-                yield here / name
+                yield Path(dirpath) / name
 
 
-_PNPM_KEY_RE = re.compile(r'^/?(?P<name>(?:@[^/@\s]+/)?[^@/\s][^@\s]*)@(?P<version>[0-9][^\s(]*)')
-_YARN_V1_VERSION_RE = re.compile(r'^\s+version\s+"?([^"\s]+)"?\s*$')
-_YARN_V1_HEADER_RE = re.compile(r'^"?(?P<name>(?:@[^/@\s]+/)?[^@\s"]+)@')
+def _npm_lock(text: str) -> Pins:
+    data = json.loads(text)
+    if data.get("packages"):  # lockfile v2/v3
+        for path, meta in data["packages"].items():
+            if "node_modules/" in path and meta.get("version"):
+                # an aliased install records its real name in "name"
+                yield meta.get("name") or path.rsplit("node_modules/", 1)[-1], meta["version"]
+        return
+
+    def walk(deps):  # lockfile v1 nests dependencies
+        for name, meta in (deps or {}).items():
+            if re.match(r"\d", meta.get("version", "")):
+                yield name, meta["version"]
+            yield from walk(meta.get("dependencies"))
+    yield from walk(data.get("dependencies"))
 
 
-def read_npm_lockfile_full(workspace: Path) -> Dict[str, str]:
-    """package-lock.json (v2/v3) -> {name: version}, including transitive deps."""
-    pins: Dict[str, str] = {}
-    for lock in _iter_files(workspace, "package-lock.json"):
-        try:
-            data = json.loads(lock.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            continue
-        packages = data.get("packages") or {}
-        if not isinstance(packages, dict):
-            continue
-        for path, meta in packages.items():
-            if not path.startswith("node_modules/") or not isinstance(meta, dict):
-                continue
-            name = path.rsplit("node_modules/", 1)[-1]
-            version = meta.get("version")
-            if name and isinstance(version, str):
-                pins[name] = version
-    return pins
+# Keys under `packages:`  v9 `lodash@4.17.20`, v6 `/lodash@4.17.20(peer@1.0.0)`, v5 `/lodash/4.17.20_peer@1`
+_PNPM_KEY_RE = re.compile(r"""^  ['"]?/?((?:@[^/@\s]+/)?[^@/\s'"]+)[@/](\d[^\s('":_]*)""")
 
 
-def read_pnpm_lockfile_full(workspace: Path) -> Dict[str, str]:
-    """pnpm-lock.yaml -> {name: version}, flattened resolved tree."""
-    pins: Dict[str, str] = {}
-    try:
-        import yaml
-    except ImportError:
-        return pins
-    for lock in _iter_files(workspace, "pnpm-lock.yaml"):
-        try:
-            data = yaml.safe_load(lock.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(data, dict):
-            continue
-        packages = data.get("packages") or {}
-        if not isinstance(packages, dict):
-            continue
-        for key, meta in packages.items():
-            match = _PNPM_KEY_RE.match(str(key))
-            if not match:
-                continue
-            version = match.group("version")
-            if isinstance(meta, dict) and isinstance(meta.get("version"), str):
-                version = meta["version"]
-            pins[match.group("name")] = version
-    return pins
-
-
-def read_yarn_lockfile_full(workspace: Path) -> Dict[str, str]:
-    """yarn.lock -> {name: version}. Handles classic v1 and Berry (YAML)."""
-    pins: Dict[str, str] = {}
-    for lock in _iter_files(workspace, "yarn.lock"):
-        try:
-            text = lock.read_text(encoding="utf-8")
-        except OSError:
-            continue
-
-        if "__metadata" in text:
-            try:
-                import yaml
-                data = yaml.safe_load(text)
-            except Exception:
-                data = None
-            if isinstance(data, dict):
-                for key, meta in data.items():
-                    if key == "__metadata" or not isinstance(meta, dict):
-                        continue
-                    version = meta.get("version")
-                    header = _YARN_V1_HEADER_RE.match(str(key).split(",")[0].strip())
-                    if header and isinstance(version, str):
-                        pins[header.group("name")] = version
-                continue
-
-        current = None
-        for line in text.splitlines():
-            if not line.strip() or line.lstrip().startswith("#"):
-                continue
-            if not line[0].isspace():
-                header = _YARN_V1_HEADER_RE.match(line.split(",")[0].strip())
-                current = header.group("name") if header else None
-                continue
-            if current:
-                version_match = _YARN_V1_VERSION_RE.match(line)
-                if version_match:
-                    pins[current] = version_match.group(1)
-                    current = None
-    return pins
-
-
-def _parse_requirements_txt(text: str) -> List[Package]:
-    deps = []
+def _pnpm_lock(text: str) -> Pins:
+    in_packages = False
     for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or line.startswith("-"):
-            continue
-        match = re.match(r'^([A-Za-z0-9_.-]+)\s*==\s*([\d][\w.\-]*)', line)
-        if match:
-            deps.append(Package("pip", match.group(1), match.group(2), "requirements.txt"))
-    return deps
+        if line and not line[0].isspace():
+            in_packages = line.startswith("packages:")
+        elif in_packages and (match := _PNPM_KEY_RE.match(line)):
+            yield match.group(1), match.group(2)
 
 
-def _parse_pyproject_toml(text: str) -> List[Package]:
-    deps = []
-    in_deps = False
+# v1 `lodash@^4.17.0, lodash@^4.17.20:`  Berry `"lodash@npm:^4.17.20":`
+_YARN_HEADER_RE = re.compile(r'^"?((?:@[^/@\s]+/)?[^@\s"]+)@(?:npm:((?:@[^/@\s]+/)?[A-Za-z][^@\s"]*)@)?')
+_YARN_VERSION_RE = re.compile(r'^\s+version:?\s+"?([^"\s]+)"?\s*$')
+
+
+def _yarn_lock(text: str) -> Pins:
+    current = None
     for line in text.splitlines():
-        stripped = line.strip()
-        if re.match(r'^dependencies\s*=\s*\[', stripped):
-            in_deps = True
+        if not line.strip() or line.startswith("#"):
             continue
-        if in_deps:
-            if stripped.startswith("]"):
-                in_deps = False
-                continue
-            match = re.match(r'^["\']([A-Za-z0-9_.-]+)\s*==\s*([\d][\w.\-]*)', stripped)
-            if match:
-                deps.append(Package("pip", match.group(1), match.group(2), "pyproject.toml"))
-    return deps
+        if not line[0].isspace():
+            header = _YARN_HEADER_RE.match(line)
+            current = (header.group(2) or header.group(1)) if header else None
+        elif current and (match := _YARN_VERSION_RE.match(line)):
+            if match.group(1) != "0.0.0-use.local":  # Berry workspace member
+                yield current, match.group(1)
+            current = None
 
 
-def _parse_go_mod(text: str) -> List[Package]:
-    deps = []
-    in_require = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("require ("):
-            in_require = True
+def _toml_lock(text: str) -> Pins:
+    """uv.lock and poetry.lock share the same [[package]] table."""
+    for pkg in tomllib.loads(text).get("package", []):
+        source = pkg.get("source")
+        if isinstance(source, dict) and source.keys() & {"virtual", "editable", "directory"}:
+            continue  # the project itself
+        if pkg.get("name") and pkg.get("version"):
+            yield pkg["name"], pkg["version"]
+
+
+def _cargo_lock(text: str) -> Pins:
+    for pkg in tomllib.loads(text).get("package", []):
+        if str(pkg.get("source", "")).startswith(("registry+", "sparse+")):  # not a local crate
+            yield pkg["name"], pkg["version"]
+
+
+_PIN_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9_.-]*)\s*(?:\[[^\]]*\])?\s*={2,3}\s*(\d[^\s;,#\\*]*)(\*?)")
+
+
+def _requirements(lines: List[str], path: Path) -> Pins:
+    unpinned = 0
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith(("#", "-")):
             continue
-        if in_require:
-            if stripped == ")":
-                in_require = False
-                continue
-            parts = stripped.split()
-            if len(parts) >= 2:
-                deps.append(Package("go", parts[0], parts[1].lstrip("v"), "go.mod"))
-        elif stripped.startswith("require "):
-            parts = stripped.split()
-            if len(parts) >= 3:
-                deps.append(Package("go", parts[1], parts[2].lstrip("v"), "go.mod"))
-    return deps
+        match = _PIN_RE.match(line)
+        if match and not match.group(3):
+            yield match.group(1), match.group(2)
+        else:
+            unpinned += 1
+    if unpinned:
+        print(f"patchbot: {path}: skipped {unpinned} requirement(s) not pinned with ==", file=sys.stderr)
 
 
-def _parse_cargo_toml(text: str) -> List[Package]:
-    deps = []
-    in_deps = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if re.match(r'^\[dependencies\]', stripped, re.IGNORECASE):
-            in_deps = True
-            continue
-        if in_deps:
-            if stripped.startswith("["):
-                in_deps = False
-                continue
-            if not stripped or stripped.startswith("#"):
-                continue
-            match = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"', stripped)
-            if not match:
-                match = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*\{.*version\s*=\s*"([^"]*)"', stripped)
-            if match:
-                deps.append(Package("cargo", match.group(1), match.group(2), "Cargo.toml"))
-    return deps
+def _requirements_txt(text: str, path: Path) -> Pins:
+    # `pip-compile --generate-hashes` continues lines with a backslash
+    yield from _requirements(text.replace("\\\n", " ").splitlines(), path)
+
+
+def _pyproject(text: str, path: Path) -> Pins:
+    project = tomllib.loads(text).get("project", {})
+    lines = list(project.get("dependencies", []))
+    for extra in project.get("optional-dependencies", {}).values():
+        lines.extend(extra)
+    yield from _requirements(lines, path)
+
+
+def _go_mod(text: str) -> Pins:
+    for match in re.finditer(r"(?m)^\s*(?:require\s+)?([\w.~-]+\.[\w.~/-]+)\s+v(\d\S*)", _go_requires(text)):
+        yield match.group(1), match.group(2)
+
+
+def _go_requires(text: str) -> str:
+    """Only require directives: `replace`, `exclude` and `retract` also list versions."""
+    text = re.sub(r"//.*", "", text)
+    blocks = re.findall(r"(?ms)^require\s*\((.*?)^\s*\)", text)
+    return "\n".join(blocks + re.findall(r"(?m)^require\s+[^(\s].*$", text))
+
+
+def _cargo_toml(text: str) -> Pins:
+    data = tomllib.loads(text)
+    tables = [data, data.get("workspace", {}), *data.get("target", {}).values()]
+    for table in tables:
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for name, spec in table.get(section, {}).items():
+                version = spec.get("version") if isinstance(spec, dict) else spec
+                match = re.match(r"^[=^~\s]*(\d[\w.+-]*)$", version or "")
+                if match:
+                    yield (spec.get("package", name) if isinstance(spec, dict) else name), match.group(1)
+
+
+_LOCKS = {
+    "package-lock.json": ("npm", _npm_lock),
+    "npm-shrinkwrap.json": ("npm", _npm_lock),
+    "pnpm-lock.yaml": ("npm", _pnpm_lock),
+    "yarn.lock": ("npm", _yarn_lock),
+    "uv.lock": ("pip", _toml_lock),
+    "poetry.lock": ("pip", _toml_lock),
+    "Cargo.lock": ("cargo", _cargo_lock),
+    "go.mod": ("go", _go_mod),
+}
 
 
 def collect(workspace: Path) -> List[Package]:
-    """Walk `workspace` and return every Package we can pin an exact version for.
-
-    JS ecosystems resolve through lockfiles (npm/pnpm/yarn all merge into
-    one flat name->version map, unioned since they're all the "npm" OSV
-    ecosystem). Other ecosystems are read straight off the manifest since
-    patchbot doesn't parse poetry.lock/Cargo.lock/go.sum: see README for
-    the CycloneDX SBOM path if you need transitive deps there.
-    """
+    """Walk `workspace` and return every Package with a known version."""
     packages: List[Package] = []
+    locked = {"uv.lock": set(), "poetry.lock": set(), "Cargo.lock": set()}
 
-    js_pins: Dict[str, str] = {}
-    js_pins.update(read_npm_lockfile_full(workspace))
-    js_pins.update(read_pnpm_lockfile_full(workspace))
-    js_pins.update(read_yarn_lockfile_full(workspace))
-    for name, version in js_pins.items():
-        packages.append(Package("npm", name, version, "lockfile"))
+    def read(path: Path, ecosystem: str, parse) -> None:
+        try:
+            pins = list(parse(path.read_text(encoding="utf-8-sig")))
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            raise RuntimeError(f"could not read {path}: {exc}") from exc
+        packages.extend(Package(ecosystem, name, version, str(path)) for name, version in dict.fromkeys(pins))
 
-    for manifest in _iter_files(workspace, "requirements.txt", "requirements-*.txt"):
-        packages.extend(_parse_requirements_txt(manifest.read_text(encoding="utf-8", errors="ignore")))
-    for manifest in _iter_files(workspace, "pyproject.toml"):
-        packages.extend(_parse_pyproject_toml(manifest.read_text(encoding="utf-8", errors="ignore")))
-    for manifest in _iter_files(workspace, "go.mod"):
-        packages.extend(_parse_go_mod(manifest.read_text(encoding="utf-8", errors="ignore")))
-    for manifest in _iter_files(workspace, "Cargo.toml"):
-        packages.extend(_parse_cargo_toml(manifest.read_text(encoding="utf-8", errors="ignore")))
+    for path in _iter_files(workspace, *_LOCKS):
+        read(path, *_LOCKS[path.name])
+        if path.name in locked:
+            locked[path.name].add(path.parent)
 
+    def has_lock(path: Path, *names: str) -> bool:
+        return any(parent in locked[name] for name in names for parent in path.parents)
+
+    # Manifests only fill in where no lockfile says what is really installed.
+    for path in _iter_files(workspace, "requirements*.txt"):
+        read(path, "pip", lambda text, path=path: _requirements_txt(text, path))
+    for path in _iter_files(workspace, "pyproject.toml"):
+        if not has_lock(path, "uv.lock", "poetry.lock"):
+            read(path, "pip", lambda text, path=path: _pyproject(text, path))
+    for path in _iter_files(workspace, "Cargo.toml"):
+        if not has_lock(path, "Cargo.lock"):
+            read(path, "cargo", _cargo_toml)
     return packages

@@ -23,7 +23,10 @@ DEPLOY_PROMPT_TEMPLATE = (
 
 
 def _client():
-    import anthropic
+    try:
+        import anthropic
+    except ImportError as exc:
+        raise RuntimeError('`patchbot managed` needs the anthropic package: pip install "patchbot[api]"') from exc
     return anthropic.Anthropic()
 
 
@@ -32,7 +35,7 @@ def cmd_init(args) -> int:
 
     agent = client.beta.agents.create(
         name="patchbot-fixer",
-        model="claude-opus-5",
+        model="claude-opus-5-6",
         system=SYSTEM_PROMPT,
         mcp_servers=[{"type": "url", "name": "github", "url": "https://api.githubcopilot.com/mcp/"}],
         tools=[

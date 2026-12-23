@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "patchbot"
-version = "0.3.0"
+dynamic = ["version"]
 description = "Bring-your-own-scanner, bring-your-own-feed vulnerability scanning with agent-driven auto-fix PRs."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,13 +20,24 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-yaml = ["PyYAML"]
+yaml = []  # kept so `patchbot[yaml]` still installs; the parsers no longer need it
 api = ["anthropic"]
 openai = ["openai"]
 dev = ["pytest"]
 
 [project.scripts]
 patchbot = "patchbot.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/PrismorSec/patchbot"
+Changelog = "https://github.com/PrismorSec/patchbot/blob/main/CHANGELOG.md"
+Issues = "https://github.com/PrismorSec/patchbot/issues"
+
+[tool.hatch.version]
+path = "patchbot/__init__.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["patchbot", "tests", "CHANGELOG.md"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["patchbot"]

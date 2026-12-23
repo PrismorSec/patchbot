@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import List
 
 from patchbot.models import Finding, Package
-from patchbot.versions import fixed_versions_for, in_range
-from patchbot.feeds.osv import classify_severity, summary_of, url_for, _ECOSYSTEM_MAP
+from patchbot.versions import in_range
+from patchbot.feeds.osv import finding_from
 
 
 def _load(source: str) -> list:
@@ -26,31 +26,22 @@ def _load(source: str) -> list:
 
 
 def match(packages: List[Package], config: dict) -> List[Finding]:
+    name = config.get("name", "file")
     source = config.get("url") or config.get("path")
     if not source:
-        return []
-    vulns = _load(source)
+        raise ValueError(f"feed {name!r} needs a 'url' or a 'path'")
+
+    by_key: dict = {}
+    for pkg in packages:
+        by_key.setdefault(pkg.key, []).append(pkg)
 
     findings: List[Finding] = []
-    for pkg in packages:
-        osv_eco = _ECOSYSTEM_MAP.get(pkg.ecosystem)
-        if not osv_eco:
+    for vuln in _load(source):
+        if vuln.get("withdrawn"):
             continue
-        for vuln in vulns:
-            for affected in vuln.get("affected") or []:
-                if affected.get("package", {}).get("ecosystem") != osv_eco:
-                    continue
-                if affected.get("package", {}).get("name") != pkg.name:
-                    continue
-                if not in_range(pkg.version, affected):
-                    continue
-                findings.append(Finding(
-                    id=vuln.get("id", "UNKNOWN"),
-                    package=pkg,
-                    fixed_versions=sorted(set(fixed_versions_for(pkg.version, affected))),
-                    severity=classify_severity(vuln),
-                    summary=summary_of(vuln),
-                    url=url_for(vuln),
-                    source=config.get("name", "file"),
-                ))
+        for affected in vuln.get("affected") or []:
+            target = affected.get("package") or {}
+            key = Package(target.get("ecosystem", ""), target.get("name", ""), "").key
+            findings.extend(finding_from(vuln, pkg, name)
+                            for pkg in by_key.get(key, []) if in_range(pkg.version, affected))
     return findings

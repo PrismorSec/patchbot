@@ -9,7 +9,13 @@ from __future__ import annotations
 import json
 from typing import List
 
+from patchbot.feeds.osv import finding_from
 from patchbot.models import Finding, Package
+
+
+def _severity(raw) -> str:
+    raw = (raw or "unknown").lower()
+    return "low" if raw == "negligible" else raw
 
 
 def parse_trivy(raw: str) -> List[Finding]:
@@ -28,8 +34,8 @@ def parse_trivy(raw: str) -> List[Finding]:
                 id=vuln.get("VulnerabilityID", "UNKNOWN"),
                 package=pkg,
                 fixed_versions=[v.strip() for v in fixed.split(",") if v.strip()],
-                severity=(vuln.get("Severity") or "unknown").lower(),
-                summary=vuln.get("Title") or vuln.get("Description", "")[:200],
+                severity=_severity(vuln.get("Severity")),
+                summary=vuln.get("Title") or (vuln.get("Description") or "")[:200],
                 url=vuln.get("PrimaryURL", ""),
                 source="trivy",
             ))
@@ -53,10 +59,11 @@ def parse_grype(raw: str) -> List[Finding]:
             id=vuln.get("id", "UNKNOWN"),
             package=pkg,
             fixed_versions=list(fixed),
-            severity=(vuln.get("severity") or "unknown").lower(),
-            summary=vuln.get("description", "")[:200],
+            severity=_severity(vuln.get("severity")),
+            summary=(vuln.get("description") or "")[:200],
             url=(vuln.get("dataSource") or ""),
             source="grype",
+            aliases=[r["id"] for r in match.get("relatedVulnerabilities") or [] if r.get("id")],
         ))
     return findings
 
@@ -74,21 +81,7 @@ def parse_osv_scanner(raw: str) -> List[Finding]:
                 path=result.get("source", {}).get("path", ""),
             )
             for vuln in pkg_entry.get("vulnerabilities") or []:
-                fixed = []
-                for affected in vuln.get("affected") or []:
-                    for rng in affected.get("ranges") or []:
-                        for event in rng.get("events") or []:
-                            if "fixed" in event:
-                                fixed.append(event["fixed"])
-                findings.append(Finding(
-                    id=vuln.get("id", "UNKNOWN"),
-                    package=pkg,
-                    fixed_versions=sorted(set(fixed)),
-                    severity="unknown",
-                    summary=vuln.get("summary", ""),
-                    url=f"https://osv.dev/vulnerability/{vuln.get('id', '')}",
-                    source="osv-scanner",
-                ))
+                findings.append(finding_from(vuln, pkg, "osv-scanner"))
     return findings
 
 

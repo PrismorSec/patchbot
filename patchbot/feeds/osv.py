@@ -3,21 +3,26 @@
 Batch-query adapted from prismor's supplychain/scoring/osv_lookup.py:
 querybatch returns id+modified only, so full details (severity, summary,
 fixed versions) are fetched once per distinct vuln ID rather than once
-per package. Fails open: network errors yield no findings, never a crash.
+per package. An unreachable API raises: a scan that could not finish must
+not look like a clean one.
 """
 from __future__ import annotations
 
 import json
+import re
+import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional
 
-from patchbot.models import Finding, Package
-from patchbot.versions import fixed_versions_for
+from patchbot import __version__
+from patchbot.models import Finding, Package, normalize_name
+from patchbot.versions import fixed_versions_for, parse_version
 
 OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_VULN_URL_TEMPLATE = "https://api.osv.dev/v1/vulns/{id}"
-_DETAIL_FETCH_CAP = 200
+_ATTEMPTS = 3
 
 _ECOSYSTEM_MAP = {
     "npm": "npm", "pnpm": "npm", "yarn": "npm", "bun": "npm",
@@ -29,30 +34,23 @@ _ECOSYSTEM_MAP = {
 }
 
 
-def _post_json(url: str, body: Dict[str, Any], timeout: int = 10):
-    try:
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Accept": "application/json",
-                     "User-Agent": "patchbot/1.0"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
-
-
-def _get_json(url: str, timeout: int = 5):
-    try:
-        req = urllib.request.Request(
-            url, headers={"Accept": "application/json", "User-Agent": "patchbot/1.0"},
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
+def _request(url: str, body: Optional[Dict[str, Any]] = None, timeout: int = 20) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8") if body is not None else None,
+        headers={"Content-Type": "application/json", "Accept": "application/json",
+                 "User-Agent": f"patchbot/{__version__}"},
+    )
+    for attempt in range(1, _ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (OSError, ValueError) as exc:
+            client_error = isinstance(exc, urllib.error.HTTPError) and exc.code < 500 and exc.code != 429
+            if client_error or attempt == _ATTEMPTS:
+                raise RuntimeError(f"OSV.dev request failed, so the scan is incomplete: {exc} ({url})") from exc
+            time.sleep(attempt)
+    raise AssertionError("unreachable")
 
 
 def classify_severity(vuln: Dict[str, Any]) -> str:
@@ -60,13 +58,15 @@ def classify_severity(vuln: Dict[str, Any]) -> str:
         return "critical"
     db = vuln.get("database_specific") or {}
     text = str(db.get("severity") or "").lower()
+    text = {"moderate": "medium"}.get(text, text)  # GitHub's word for medium
     if text in ("critical", "high", "medium", "low"):
         return text
     for sev in vuln.get("severity") or []:
         vector = str(sev.get("score") or "")
         if "CVSS" not in vector:
             continue
-        n_high_impact = vector.count(":H")
+        # C/I/A in CVSS 3, VC/VI/VA in CVSS 4. Not AC:H or PR:H, which lower the score.
+        n_high_impact = len(re.findall(r"/V?[CIA]:H", vector))
         network = "AV:N" in vector
         if network and n_high_impact >= 3:
             return "critical"
@@ -93,59 +93,60 @@ def url_for(vuln: Dict[str, Any]) -> str:
     return f"https://osv.dev/vulnerability/{vuln.get('id', '')}"
 
 
+def finding_from(vuln: Dict[str, Any], pkg: Package, source: str) -> Finding:
+    """One OSV record + the installed package it affects -> Finding."""
+    fixed = set()
+    for affected in vuln.get("affected") or []:
+        target = affected.get("package") or {}
+        # One advisory can cover several packages; only this one's fixes count.
+        if Package(target.get("ecosystem", ""), target.get("name", ""), "").key == pkg.key:
+            fixed.update(fixed_versions_for(pkg.version, affected))
+    return Finding(
+        id=vuln.get("id", "UNKNOWN"),
+        package=pkg,
+        fixed_versions=sorted(fixed, key=parse_version),
+        severity=classify_severity(vuln),
+        summary=summary_of(vuln),
+        url=url_for(vuln),
+        source=source,
+        aliases=list(vuln.get("aliases") or []),
+    )
+
+
 def match(packages: List[Package], config: dict) -> List[Finding]:
     """Query OSV for every package and return Findings with fixed_versions."""
-    by_key = {}  # (name, patchwork_ecosystem, version) -> Package
-    to_query = []  # (name, patchwork_ecosystem, version, osv_ecosystem)
+    by_query: Dict[tuple, List[Package]] = {}
     for pkg in packages:
-        osv_eco = _ECOSYSTEM_MAP.get(pkg.ecosystem)
-        if not osv_eco:
-            continue
-        key = (pkg.name, pkg.ecosystem, pkg.version)
-        by_key[key] = pkg
-        to_query.append((*key, osv_eco))
+        ecosystem = _ECOSYSTEM_MAP.get(pkg.ecosystem)
+        if ecosystem:
+            query = (normalize_name(pkg.ecosystem, pkg.name), ecosystem, pkg.version)
+            by_query.setdefault(query, []).append(pkg)
 
-    if not to_query:
-        return []
+    ids: Dict[tuple, List[str]] = {}
+    pending = [(query, None) for query in by_query]
+    while pending:
+        chunk, pending = pending[:100], pending[100:]
+        queries = [
+            {"package": {"name": n, "ecosystem": e}, "version": v, **({"page_token": token} if token else {})}
+            for (n, e, v), token in chunk
+        ]
+        results = _request(OSV_BATCH_URL, {"queries": queries}).get("results") or []
+        if len(results) != len(chunk):
+            raise RuntimeError("OSV.dev returned a partial answer, so the scan is incomplete")
+        for (query, _token), result in zip(chunk, results):
+            result = result or {}
+            ids.setdefault(query, []).extend(v["id"] for v in result.get("vulns") or [])
+            if result.get("next_page_token"):
+                pending.append((query, result["next_page_token"]))
 
-    id_map: Dict[tuple, List[str]] = {}
-    all_ids: set = set()
-    chunk_size = 100
-    for start in range(0, len(to_query), chunk_size):
-        chunk = to_query[start:start + chunk_size]
-        body = {"queries": [{"package": {"name": n, "ecosystem": e}, "version": v} for n, _eco, v, e in chunk]}
-        data = _post_json(OSV_BATCH_URL, body)
-        results = (data or {}).get("results") or []
-        for (n, eco, v, _e), result in zip(chunk, results):
-            ids = [vv["id"] for vv in (result or {}).get("vulns") or [] if vv.get("id")]
-            id_map[(n, eco, v)] = ids
-            all_ids.update(ids)
-        if not data:
-            for (n, eco, v, _e) in chunk:
-                id_map.setdefault((n, eco, v), [])
+    distinct = sorted({vid for found in ids.values() for vid in found})
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        details = dict(zip(distinct, pool.map(
+            lambda vid: _request(OSV_VULN_URL_TEMPLATE.format(id=vid)), distinct)))
 
-    detail_cache: Dict[str, Any] = {}
-    for vid in sorted(all_ids)[:_DETAIL_FETCH_CAP]:
-        detail_cache[vid] = _get_json(OSV_VULN_URL_TEMPLATE.format(id=vid))
-
-    findings: List[Finding] = []
-    for key, ids in id_map.items():
-        pkg = by_key[key]
-        _name, _eco, version = key
-        for vid in ids:
-            vuln = detail_cache.get(vid)
-            if not vuln or vuln.get("withdrawn"):
-                continue
-            fixed = []
-            for affected in vuln.get("affected") or []:
-                fixed.extend(fixed_versions_for(version, affected))
-            findings.append(Finding(
-                id=vid,
-                package=pkg,
-                fixed_versions=sorted(set(fixed)),
-                severity=classify_severity(vuln),
-                summary=summary_of(vuln),
-                url=url_for(vuln),
-                source="osv",
-            ))
-    return findings
+    return [
+        finding_from(details[vid], pkg, "osv")
+        for query, found in ids.items()
+        for vid in found if not details[vid].get("withdrawn")
+        for pkg in by_query[query]
+    ]

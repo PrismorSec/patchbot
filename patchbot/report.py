@@ -4,16 +4,17 @@ from __future__ import annotations
 import json
 from typing import List
 
-from patchbot.models import Finding, SEVERITY_ORDER, severity_rank, sort_findings
+from patchbot import __version__
+from patchbot.models import Finding, severity_rank, sort_findings
 
 TOOL_NAME = "patchbot"
-TOOL_URI = "https://github.com/ar9av/patchbot"
+TOOL_URI = "https://github.com/PrismorSec/patchbot"
 
 
 def to_table(findings: List[Finding]) -> str:
     if not findings:
         return "No vulnerabilities found.\n"
-    rows = [("SEVERITY", "PACKAGE", "VERSION", "ID", "FIXED IN", "SOURCE")]
+    rows = [("SEVERITY", "PACKAGE", "VERSION", "ID", "FIXED IN", "FILE", "SOURCE")]
     for f in sort_findings(findings):
         rows.append((
             f.severity.upper(),
@@ -21,6 +22,7 @@ def to_table(findings: List[Finding]) -> str:
             f.package.version,
             f.id,
             ", ".join(f.fixed_versions) or "-",
+            f.package.path or "-",
             f.source,
         ))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
@@ -39,6 +41,7 @@ def to_json(findings: List[Finding]) -> str:
                         "version": f.package.version, "path": f.package.path},
             "fixed_versions": f.fixed_versions,
             "severity": f.severity,
+            "aliases": f.aliases,
             "summary": f.summary,
             "url": f.url,
             "source": f.source,
@@ -60,7 +63,7 @@ def to_sarif(findings: List[Finding]) -> str:
             rules.append({
                 "id": f.id,
                 "shortDescription": {"text": f.summary or f.id},
-                "helpUri": f.url,
+                "helpUri": f.url or TOOL_URI,
                 "defaultConfiguration": {"level": _SARIF_LEVEL.get(f.severity, "note")},
                 "properties": {"severity": f.severity},
             })
@@ -80,7 +83,7 @@ def to_sarif(findings: List[Finding]) -> str:
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
-            "tool": {"driver": {"name": TOOL_NAME, "informationUri": TOOL_URI, "rules": rules}},
+            "tool": {"driver": {"name": TOOL_NAME, "version": __version__, "informationUri": TOOL_URI, "rules": rules}},
             "results": results,
         }],
     }
